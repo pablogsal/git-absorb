@@ -5,8 +5,8 @@ use anyhow::{anyhow, Result};
 mod commute;
 mod config;
 mod owned;
+mod rewrite;
 mod stack;
-#[cfg(test)]
 mod weave;
 
 use git2::DiffStats;
@@ -22,6 +22,7 @@ pub struct Config<'a> {
     pub and_rebase: bool,
     pub rebase_options: &'a Vec<&'a str>,
     pub whole_file: bool,
+    pub rewrite: bool,
     pub one_fixup_per_commit: bool,
     pub squash: bool,
     pub message: Option<&'a str>,
@@ -41,6 +42,9 @@ fn run_with_repo(logger: &slog::Logger, config: &Config, repo: &git2::Repository
         return Err(anyhow!(
             "REBASE_OPTIONS were specified without --and-rebase flag"
         ));
+    }
+    if config.rewrite && repo.config()?.get_bool("commit.gpgsign").unwrap_or(false) {
+        return Err(anyhow!("--rewrite cannot sign, but commit.gpgSign is set"));
     }
 
     let mut we_added_everything_to_index = false;
@@ -80,6 +84,8 @@ fn run_with_repo(logger: &slog::Logger, config: &Config, repo: &git2::Repository
             .id_abbrev(40)
             .ignore_filemode(true)
             .ignore_submodules(true);
+        // attribute lines the way git blame does, where a diff is ambiguous
+        ret.indent_heuristic(config.rewrite);
         ret
     });
 
@@ -136,6 +142,10 @@ fn run_with_repo(logger: &slog::Logger, config: &Config, repo: &git2::Repository
                     "status" => format!("{:?}", index_patch.status),
             );
             non_modified_patches += 1;
+            continue 'patch;
+        }
+        if config.rewrite {
+            // the hunks are attributed by line ownership further down
             continue 'patch;
         }
 
@@ -356,6 +366,11 @@ fn run_with_repo(logger: &slog::Logger, config: &Config, repo: &git2::Repository
             // we didn't commit anything, but we applied a hunk
             head_tree = new_head_tree;
         }
+    }
+
+    if config.rewrite {
+        modified_hunks_without_target =
+            rewrite::run(repo, &stack, &index, &mut head_tree, config.dry_run, logger)?;
     }
 
     if we_added_everything_to_index {
@@ -582,6 +597,8 @@ fn index_stats(repo: &git2::Repository) -> Result<git2::DiffStats> {
 enum Announcement<'r> {
     Committed(&'r git2::Commit<'r>, &'r str, &'r git2::DiffStats),
     WouldHaveCommitted(&'r str, &'r git2::DiffStats),
+    Rewrote(&'r git2::Commit<'r>, git2::Oid),
+    WouldHaveRewritten(&'r git2::Commit<'r>),
     WouldHaveRebased(&'r std::process::Command),
     HowToSquash(String),
     NothingStagedAfterAutoStaging,
@@ -589,9 +606,11 @@ enum Announcement<'r> {
     NoFileModifications,
     NonFileModifications,
     FileModificationsWithoutTarget,
+    FileModificationsWithoutSingleOwner,
     CannotFixUpPastFirstCommit,
     CannotFixUpPastMerge(&'r git2::Commit<'r>),
     WillNotFixUpPastAnotherAuthor(&'r git2::Commit<'r>),
+    CannotRewritePast(&'r git2::Commit<'r>),
     WillNotFixUpPastStackLimit(usize),
     CommitsHiddenByBase(&'r str),
     CommitsHiddenByBranches,
@@ -620,6 +639,19 @@ fn announce(logger: &slog::Logger, announcement: Announcement) {
             "would have committed";
             "fixup" => fixup,
             "header" => format_change_header(diff),
+        ),
+        Announcement::Rewrote(commit, new) => info!(
+            logger,
+            "rewrote";
+            "commit" => commit.summary().unwrap_or_default(),
+            "from" => &commit.id().to_string()[..7],
+            "to" => &new.to_string()[..7],
+        ),
+        Announcement::WouldHaveRewritten(commit) => info!(
+            logger,
+            "would have rewritten";
+            "commit" => commit.summary().unwrap_or_default(),
+            "from" => &commit.id().to_string()[..7],
         ),
         Announcement::WouldHaveRebased(command) => info!(
             logger, "would have run git rebase"; "command" => format!("{:?}", command)
@@ -653,6 +685,11 @@ fn announce(logger: &slog::Logger, announcement: Announcement) {
             "Some file modifications did not have an available commit to fix up. \
                 You will have to manually create fixup commits."
         ),
+        Announcement::FileModificationsWithoutSingleOwner => warn!(
+            logger,
+            "Some file modifications did not clearly belong to one commit, \
+                so they were not absorbed."
+        ),
         Announcement::CannotFixUpPastFirstCommit => warn!(
             logger,
             "Cannot fix up past the first commit in the repository."
@@ -665,6 +702,12 @@ fn announce(logger: &slog::Logger, announcement: Announcement) {
         Announcement::WillNotFixUpPastAnotherAuthor(commit) => warn!(
             logger,
             "Will not fix up past commits by another author. Use --force-author to override";
+            "commit" => commit.id().to_string()
+        ),
+        Announcement::CannotRewritePast(commit) => warn!(
+            logger,
+            "Some file modifications were not absorbed. Cannot rewrite past \
+                a commit that is signed or at the edge of a shallow clone";
             "commit" => commit.id().to_string()
         ),
         Announcement::WillNotFixUpPastStackLimit(max_stack_limit) => warn!(
@@ -2116,6 +2159,7 @@ lines
         and_rebase: false,
         rebase_options: &Vec::new(),
         whole_file: false,
+        rewrite: false,
         one_fixup_per_commit: false,
         squash: false,
         message: None,
